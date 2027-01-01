@@ -37,8 +37,8 @@ export const Header: React.FC<HeaderProps> = ({
                     className="flex items-center gap-2 text-[12px] text-text-secondary hover:text-text-primary transition-colors"
                     aria-label="Engine health status"
                 >
-                    <div className={`w-2 h-2 rounded-full ${sidecars?.all_ready ? "bg-success" : "bg-warning"}`} />
-                    <span>Engines: {sidecars?.all_ready ? "Ready" : "Warning"}</span>
+                    <div className={`w-2 h-2 rounded-full ${!sidecars ? "bg-text-disabled" : sidecars.all_ready ? "bg-success" : "bg-warning"}`} />
+                    <span>Engines: {!sidecars ? "Checking…" : sidecars.all_ready ? "Ready" : "Warning"}</span>
                 </button>
 
                 <button
@@ -54,7 +54,7 @@ export const Header: React.FC<HeaderProps> = ({
                     ) : (
                         <>
                             <Cpu className="w-3.5 h-3.5" />
-                            <span>CPU: {hardware?.cpu_cores || 0} Cores</span>
+                            <span>CPU: {hardware ? `${hardware.cpu_cores} Cores` : "…"}</span>
                         </>
                     )}
                 </button>

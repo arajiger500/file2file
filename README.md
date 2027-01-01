@@ -38,10 +38,12 @@ Packages remain unsigned unless release signing is configured. Windows SmartScre
 File2File provides one conversion workflow for several file families:
 
 - **Documents:** PDF, DOCX, HTML, Markdown, TXT, EPUB, RTF, ODT
-- **Data:** CSV, JSON, YAML, TOML, XML, XLSX, SQL, SQLite, BibTeX, ICS and logs
+- **Data:** CSV, TSV, JSON, YAML, TOML, XML, XLSX, SQL, SQLite, BibTeX, ICS and logs
 - **Images:** PNG, JPEG, WebP, BMP, TIFF, ICO, TGA, PSD and SVG
 - **Media:** MP4, MKV, MOV, AVI, WebM, GIF, MP3, WAV, FLAC, AAC, OGG, M4A and Opus
-- **Archives:** ZIP creation/extraction and folder archiving
+- **Archives:** ZIP creation/extraction, TAR/TAR.GZ input and folder archiving
+
+Common alternative spellings such as `.jfif`, `.tif`, `.htm`, `.markdown`, `.yml`, `.mpg` and `.sqlite3` are treated as the format they stand for.
 
 Actual availability is determined by the input/target pair and the conversion engines installed on the machine.
 
@@ -69,6 +71,7 @@ The backend resolves conversion engines in this order:
 1. a real executable beside the application, when present
 2. application data `bin/` directory
 3. system `PATH`
+4. on macOS, the usual Homebrew and MacPorts directories, because apps started from Finder do not inherit the shell's `PATH`
 
 File2File does not bundle converter engines. The desktop application can start without them, but conversion categories that depend on external engines require those engines to be installed. Engine Health distinguishes a missing executable from one that was found but failed its bounded identity/version probe.
 
@@ -98,6 +101,12 @@ The DEB package declares the main runtime packages it needs. AppImage users shou
 - ImageMagick
 - Poppler utilities
 
+### Engine versions
+
+The conversion tests run against FFmpeg 4.4 and newer, ImageMagick 6 and 7, and Pandoc 2.9 and newer. Pandoc 3 is recommended; reading RTF needs at least Pandoc 2.14.2.
+
+On Ubuntu and Debian, SVG input also needs ImageMagick's `libmagickcore-…-extra` package, which the DEB recommends. Ubuntu 22.04 and Debian 12 do not let ImageMagick read or write PDF, a rule set in `/etc/ImageMagick-6/policy.xml`; image-to-PDF conversion reports this instead of bypassing the rule.
+
 The Engine Health panel shows which engines File2File can currently see. Formats whose required engine is missing or unusable are disabled with the specific missing dependency. Restart the application or use the refresh control after changing `PATH` or the application-data `bin/` directory.
 
 ## Features
@@ -118,7 +127,7 @@ Depending on the conversion:
 
 - CRF / rate control
 - target resolution
-- hardware encoder selection
+- hardware encoder selection (only encoders that passed a short test encode on this machine are listed; if one still fails on a file, File2File falls back to software and says so)
 - metadata stripping
 - audio bitrate
 - output collision policy
@@ -128,7 +137,7 @@ Metadata removal is implemented for FFmpeg media and ImageMagick image routes. F
 
 ### Validation and failure handling
 
-Media inputs are probed before conversion. Jobs stage output in a private workspace on the destination filesystem and publish it without following output symlinks. Existing files are preserved unless overwrite is explicitly selected; overwrite atomically replaces regular files. Cancellation covers queued work, child-process trees and final publication.
+Media inputs are probed before conversion, and media jobs report live progress. A media conversion has no overall time limit, but is ended after 15 minutes without progress. Jobs stage output in a private workspace on the destination filesystem and publish it without following output symlinks. Existing files are preserved unless overwrite is explicitly selected; overwrite atomically replaces regular files. Cancellation covers queued work, child-process trees and final publication.
 
 ### Safety limits
 
@@ -144,9 +153,13 @@ Archives reject traversal, absolute/drive/UNC paths, links, special files, dupli
 
 - PDF conversion is text/layout extraction; complex layout, fonts, forms and images may shift or be lost.
 - Document conversion is semantic rather than pixel-perfect and may change styles or metadata.
-- Structured conversions use the first XLSX worksheet and report that limitation before and after conversion. CSV has no native types; numeric-looking values can change type, while identifiers with leading zeroes remain strings. CSV output prefixes formula-like cells with an apostrophe to prevent spreadsheet formula execution.
-- Image conversion to JPEG flattens transparency onto white. Media conversion is lossy unless the selected codec/format is lossless.
-- ZIP/TAR conversion intentionally omits links and platform-specific special files.
+- Document output is generated from Pandoc's parsed structure, and untrusted input is parsed in Pandoc's sandbox where the installed version has one. Pictures are embedded only when they belong to the document.
+- Structured conversions use the first XLSX worksheet and report that limitation before and after conversion. CSV has no native types; only unmistakable numbers and booleans are typed, and identifiers with leading zeroes remain strings. CSV output prefixes formula-like cells with an apostrophe to prevent spreadsheet formula execution; plain negative numbers are left alone.
+- CSV input may be separated by commas, semicolons, tabs or pipes and may use UTF-8, UTF-16 or, failing those, Windows-1254. Column order is preserved.
+- XML has no single mapping to other data formats. Repeated elements become lists, attributes become `@name`, text beside attributes or children becomes `#text`, and values stay text.
+- Image conversion to JPEG flattens transparency onto white. Multi-page, layered and animated sources produce one picture. Photos are rotated upright before their EXIF orientation is removed.
+- Media conversion is lossy unless the selected codec/format is lossless. AAC output mixes more than six channels down to 5.1. Scaling keeps the aspect ratio.
+- ZIP/TAR conversion rejects archives that contain links or platform-specific special files instead of silently leaving them out.
 
 ### Browser fallback
 
@@ -205,23 +218,25 @@ The desktop build also requires the platform packages listed by the [Tauri prere
 Run the deterministic frontend and Rust checks:
 
 ```bash
+npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --test native_safety
 cargo test --locked --manifest-path src-tauri/Cargo.toml --tests --no-run
 ```
 
-The opt-in fidelity tests under `src-tauri/tests/` generate their own fixtures and are ignored by default because they require specific local converters. For example:
+The conversion tests under `src-tauri/tests/` generate their own fixtures and are ignored by default because they need FFmpeg, ImageMagick, Pandoc and Poppler on `PATH`:
 
 ```bash
-cargo test --locked --manifest-path src-tauri/Cargo.toml --test torture_tests -- --ignored
+cargo test --locked --manifest-path src-tauri/Cargo.toml --tests -- --ignored
 ```
 
 CI runs:
 
-- frontend build/typecheck
+- frontend tests and build/typecheck
 - Rust formatting
 - Rust library tests
+- conversion tests with real engines (Linux)
 - native desktop builds
 
 Release CI additionally produces the platform installers/packages.

@@ -48,15 +48,13 @@ export function App() {
 
     const loadSystemData = async () => {
         setSystemError(null);
-        const [hw, sc, ps] = await Promise.allSettled([
-            api.detectHardware(),
-            api.checkSidecars(),
-            api.getPresets(),
+        // Show each answer as it arrives: probing encoders takes longer than the other checks.
+        const checks = await Promise.allSettled([
+            api.detectHardware().then(setHardware),
+            api.checkSidecars().then(setSidecars),
+            api.getPresets().then(setPresets),
         ]);
-        if (hw.status === "fulfilled") setHardware(hw.value);
-        if (sc.status === "fulfilled") setSidecars(sc.value);
-        if (ps.status === "fulfilled") setPresets(ps.value);
-        const failures = [hw, sc, ps].filter(result => result.status === "rejected");
+        const failures = checks.filter(result => result.status === "rejected");
         if (failures.length > 0) {
             console.error("Initialization errors:", failures);
             setSystemError(`${failures.length} system check${failures.length === 1 ? "" : "s"} could not be loaded. Refresh diagnostics to retry.`);
@@ -356,15 +354,15 @@ export function App() {
                     {/* Compact Footer Status */}
                     <div className="h-[40px] border-t border-border px-4 flex items-center justify-between bg-surface-raised shrink-0">
                         <div className="flex gap-4">
-                            <span className="text-tiny font-mono text-text-muted">CPU: {hardware?.cpu_cores || 0} Cores</span>
+                            <span className="text-tiny font-mono text-text-muted">CPU: {hardware ? `${hardware.cpu_cores} Cores` : "…"}</span>
                             <span className="text-tiny font-mono text-text-muted">
-                                SIDE: {sidecars?.all_ready ? "Ready" : "Partial"}
+                                SIDE: {!sidecars ? "…" : sidecars.all_ready ? "Ready" : "Partial"}
                             </span>
                         </div>
                         <div className="flex items-center gap-1.5">
-                            <div className={`w-1.5 h-1.5 rounded-full ${sidecars?.all_ready ? "bg-success" : "bg-warning"}`} />
+                            <div className={`w-1.5 h-1.5 rounded-full ${!sidecars ? "bg-text-disabled" : sidecars.all_ready ? "bg-success" : "bg-warning"}`} />
                             <span className="text-tiny font-medium text-text-muted uppercase tracking-tighter">
-                                {sidecars?.all_ready ? "Operational" : "Limited Mode"}
+                                {!sidecars ? "Checking" : sidecars.all_ready ? "Operational" : "Limited Mode"}
                             </span>
                         </div>
                     </div>

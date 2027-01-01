@@ -724,7 +724,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                             const displayStatus = f.status === "pending" && !isConverting ? pendingLabel
                                 : f.status === "converting" && fraction !== undefined ? `${Math.round(fraction * 100)}%`
                                 : f.status;
-                            return <div key={f.id} className="px-4 py-3 flex items-center justify-between transition-colors" title={readiness?.error || readiness?.warnings.join("\n") || undefined}>
+                            return <div key={f.id} className="px-4 py-3 flex items-center justify-between gap-3 transition-colors" title={readiness?.error || readiness?.warnings.join("\n") || undefined}>
                                 <div className="flex items-center gap-2.5 truncate">
                                     <div className={`w-1.5 h-1.5 rounded-full ${
                                         f.status === "completed" ? "bg-success" :
@@ -746,7 +746,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                                         )}
                                     </div>
                                 </div>
-                                <span className={`text-tiny font-mono uppercase ${
+                                <span className={`shrink-0 text-tiny font-mono uppercase ${
                                     f.status === "completed" ? "text-success" :
                                     f.status === "converting" ? "text-accent font-semibold" :
                                     f.status === "error" ? "text-error" :

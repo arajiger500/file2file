@@ -35,6 +35,15 @@ pub fn map_technical_error(error: &str, _input_path: &str, target_format: &str) 
     }
 
     // ImageMagick specific errors
+    if err_lower.contains("rsvg-convert") {
+        return "ImageMagick has no SVG support on this computer. On Debian or Ubuntu, install its \"libmagickcore-…-extra\" package."
+            .to_string();
+    }
+    if let Some((_, rest)) = error.split_once("not allowed by the security policy `") {
+        // Ubuntu 22.04 and Debian 12 ship such a rule for PDF. It is the administrator's call.
+        let format = rest.split('\'').next().unwrap_or_default();
+        return format!("ImageMagick's security policy on this computer does not allow {format} files. An administrator can change it in ImageMagick's policy.xml.");
+    }
     if err_lower.contains("no decode delegate") {
         return "ImageMagick is missing the required delegate (decoder) for this format."
             .to_string();
@@ -93,5 +102,13 @@ mod tests {
         assert!(message.starts_with("Unsupported channel layout ş\ndetail"));
         assert!(message.ends_with('…') && message.chars().count() <= 401);
         assert_eq!(map_technical_error("short", "a", "b"), "short");
+    }
+
+    #[test]
+    fn limited_imagemagick_builds_are_explained() {
+        let policy = "convert-im6.q16: attempt to perform an operation not allowed by the security policy `PDF' @ error/constitute.c/IsCoderAuthorized/426.";
+        assert!(map_technical_error(policy, "a.png", "pdf").contains("does not allow PDF files"));
+        let svg = "convert-im6.q16: delegate failed `'rsvg-convert' -o '%o' '%i'' @ error/delegate.c/InvokeDelegate/1966.";
+        assert!(map_technical_error(svg, "a.svg", "png").contains("no SVG support"));
     }
 }

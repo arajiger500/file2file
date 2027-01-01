@@ -59,6 +59,9 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
+      - name: Frontend tests
+        run: npm test
+
       - name: Frontend build
         run: npm run build
 
@@ -76,3 +79,38 @@ jobs:
 
       - name: Build desktop binary
         run: npm run tauri build -- --no-bundle -- --locked
+
+  # These tests convert real files. Ubuntu 22.04 does not let ImageMagick write PDF, so use 24.04.
+  conversions:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install Tauri libraries and conversion engines
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            ffmpeg \
+            pandoc \
+            imagemagick \
+            libmagickcore-6.q16-7-extra \
+            poppler-utils
+
+      - name: Conversion tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --tests -- --ignored

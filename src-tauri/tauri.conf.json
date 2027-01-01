@@ -65,6 +65,9 @@
                     "pandoc",
                     "imagemagick",
                     "poppler-utils"
+                ],
+                "recommends": [
+                    "libmagickcore-6.q16-6-extra | libmagickcore-6.q16-7-extra | libmagickcore-7.q16-10-extra"
                 ]
             },
             "appimage": {
