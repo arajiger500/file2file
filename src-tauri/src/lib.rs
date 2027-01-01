@@ -1,4 +1,3 @@
-use std::path::Path;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 pub mod archive;
@@ -9,11 +8,16 @@ pub mod process;
 pub use jobs::AppState;
 
 pub mod converter;
+pub mod data;
+pub mod documents;
 pub mod errors;
 pub mod formats;
 pub mod hardware;
+pub mod image;
+pub mod media;
 pub mod registry;
 pub mod sidecar;
+pub mod text;
 
 mod commands {
     use super::*;
@@ -21,7 +25,7 @@ mod commands {
 
     #[tauri::command]
     pub async fn detect_hardware(app: AppHandle) -> HardwareInfo {
-        detect_hardware_capabilities(Some(app)).await
+        detect_hardware_capabilities(&app).await
     }
 
     #[tauri::command]
@@ -78,9 +82,7 @@ mod commands {
 
     #[tauri::command]
     pub fn show_in_folder(app: AppHandle, path: String) -> Result<(), String> {
-        let path = Path::new(&path)
-            .canonicalize()
-            .map_err(|e| format!("Output path error: {e}"))?;
+        let path = dunce::canonicalize(&path).map_err(|e| format!("Output path error: {e}"))?;
         app.opener()
             .reveal_item_in_dir(path)
             .map_err(|e| e.to_string())

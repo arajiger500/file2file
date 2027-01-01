@@ -59,53 +59,15 @@ pub struct QuickPreset {
 }
 
 pub fn get_category_for_extension(ext: &str) -> FileCategory {
-    let all = Registry::get_all_capabilities();
-    let ext_lower = ext.to_lowercase();
-
-    // First try to find it as a source format
-    if let Some(cap) = all.iter().find(|c| c.from_ext == ext_lower) {
-        return cap.category.clone();
-    }
-
-    // Then try as a target format
-    if let Some(cap) = all.iter().find(|c| c.to_ext == ext_lower) {
-        return cap.category.clone();
-    }
-
-    // Fallback to manual match for known categories that might not be in registry yet
-    match ext_lower.as_str() {
-        "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "m4v" | "ts" | "3gp" | "ogv"
-        | "vob" | "gif" => FileCategory::Video,
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma" | "aiff" => {
-            FileCategory::Audio
-        }
-        "png" | "jpg" | "jpeg" | "webp" | "avif" | "bmp" | "tiff" | "ico" | "heic" | "tga"
-        | "psd" => FileCategory::Image,
-        "pdf" | "docx" | "doc" | "md" | "html" | "txt" | "epub" | "rtf" | "odt" => {
-            FileCategory::Document
-        }
-        "svg" | "eps" | "ai" => FileCategory::Vector,
-        "csv" | "json" | "xlsx" | "xls" | "yaml" | "xml" | "toml" | "sql" | "sqlite" | "db"
-        | "bib" | "ics" | "log" => FileCategory::Data,
-        "zip" | "tar" | "gz" | "7z" | "rar" | "directory" => FileCategory::Archive,
-        _ => FileCategory::Unknown,
-    }
-}
-
-pub fn get_all_extensions() -> Vec<String> {
-    let mut exts = std::collections::HashSet::new();
-    let all = Registry::get_all_capabilities();
-    for cap in all {
-        exts.insert(cap.from_ext);
-        exts.insert(cap.to_ext);
-    }
-    let mut list: Vec<String> = exts.into_iter().collect();
-    list.sort();
-    list
+    Registry::get_compatible_targets(ext)
+        .first()
+        .map_or(FileCategory::Unknown, |route| route.category.clone())
 }
 
 pub fn get_compatible_formats(input_ext: &str) -> Vec<FormatOption> {
     let caps = Registry::get_compatible_targets(input_ext);
+    let category = get_category_for_extension(input_ext);
+    let recommended = recommended_targets(&category);
     caps.into_iter()
         .map(|c| {
             let target_category = match c.to_ext.as_str() {
@@ -166,7 +128,6 @@ pub fn get_compatible_formats(input_ext: &str) -> Vec<FormatOption> {
                     "Native structured {} serialization",
                     c.to_ext.to_uppercase()
                 ),
-                _ => format!("Convert to {}", c.to_ext),
             };
 
             FormatOption {
@@ -177,7 +138,7 @@ pub fn get_compatible_formats(input_ext: &str) -> Vec<FormatOption> {
                 description,
                 comparison_note: c.fidelity_note,
                 is_lossless: c.is_lossless,
-                is_recommended: true,
+                is_recommended: recommended.contains(&c.to_ext.as_str()),
                 recommended_for: c.recommended_for,
                 sidecar_engine: if c.from_ext == "pdf" && c.to_ext != "txt" {
                     "Poppler + Pandoc".to_string()
@@ -191,41 +152,28 @@ pub fn get_compatible_formats(input_ext: &str) -> Vec<FormatOption> {
         .collect()
 }
 
+/// The most useful targets of a category, best first.
+fn recommended_targets(category: &FileCategory) -> &'static [&'static str] {
+    match category {
+        FileCategory::Video => &["mp4", "webm", "mp3", "gif"],
+        FileCategory::Audio => &["mp3", "wav", "flac", "m4a"],
+        FileCategory::Image | FileCategory::Vector => &["webp", "png", "jpg", "pdf"],
+        FileCategory::Document => &["docx", "html", "txt", "md"],
+        FileCategory::Data => &["json", "csv", "xlsx", "yaml"],
+        FileCategory::Archive => &["zip", "folder"],
+        FileCategory::Unknown => &[],
+    }
+}
+
 pub fn get_smart_recommendations(input_ext: &str) -> Vec<FormatOption> {
     let category = get_category_for_extension(input_ext);
-    let formats = get_compatible_formats(input_ext);
-
-    let priority_list = match category {
-        FileCategory::Video => vec!["mp4", "webm", "mp3", "gif"],
-        FileCategory::Audio => vec!["mp3", "wav", "flac", "m4a"],
-        FileCategory::Image | FileCategory::Vector => vec!["webp", "png", "jpg", "pdf"],
-        FileCategory::Document => vec!["docx", "html", "txt", "md"],
-        FileCategory::Data => vec!["json", "csv", "yaml", "xml"],
-        FileCategory::Archive => vec!["zip", "folder"],
-        _ => vec![],
-    };
-
-    let mut recommended = Vec::new();
-
-    // First, pick from the priority list in order
-    for ext in priority_list {
-        if let Some(f) = formats.iter().find(|f| f.extension == ext) {
-            recommended.push(f.clone());
-        }
-    }
-
-    // If we have fewer than 4, fill with other recommended formats
-    if recommended.len() < 4 {
-        for f in formats {
-            if f.is_recommended && !recommended.iter().any(|r| r.extension == f.extension) {
-                recommended.push(f);
-                if recommended.len() >= 4 {
-                    break;
-                }
-            }
-        }
-    }
-
+    let (mut recommended, others): (Vec<_>, Vec<_>) = get_compatible_formats(input_ext)
+        .into_iter()
+        .partition(|format| format.is_recommended);
+    let priority = recommended_targets(&category);
+    recommended.sort_by_key(|f| priority.iter().position(|ext| *ext == f.extension));
+    // A source that is itself a recommended format leaves a gap.
+    recommended.extend(others);
     recommended.truncate(4);
     recommended
 }
@@ -309,6 +257,23 @@ mod tests {
             .unwrap();
         assert_eq!(docx.sidecar_engine, "Poppler + Pandoc");
         assert_eq!(text.sidecar_engine, "Poppler (Poppler-utils)");
+    }
+
+    #[test]
+    fn recommendations_are_a_short_ordered_subset() {
+        let names = |formats: Vec<FormatOption>| -> Vec<String> {
+            formats.into_iter().map(|format| format.extension).collect()
+        };
+        assert_eq!(
+            names(get_smart_recommendations("mov")),
+            ["mp4", "webm", "mp3", "gif"]
+        );
+        assert_eq!(
+            names(get_smart_recommendations("png"))[..3],
+            ["webp", "jpg", "pdf"]
+        );
+        let formats = get_compatible_formats("mov");
+        assert!(formats.iter().any(|format| !format.is_recommended));
     }
 
     #[test]

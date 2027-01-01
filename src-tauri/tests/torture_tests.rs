@@ -51,10 +51,11 @@ async fn test_transparency_preservation() {
     let mut magick_probe = get_binary_command(handle, "magick").await.unwrap();
     let probe_output = magick_probe
         .args([
-            "identify",
+            // `identify` is a subcommand only in ImageMagick 7; this form works in 6 as well.
+            output_path.to_str().unwrap(),
             "-format",
             "%[mean]",
-            output_path.to_str().unwrap(),
+            "info:",
         ])
         .output()
         .await

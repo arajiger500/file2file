@@ -20,145 +20,115 @@ pub struct HardwareInfo {
 }
 
 use crate::sidecar::get_binary_command;
+use std::time::Duration;
 
-pub async fn detect_hardware_capabilities(app: Option<tauri::AppHandle>) -> HardwareInfo {
+/// Hardware encoders the app can drive, best first.
+const HARDWARE_ENCODERS: &[(&str, &str, &str, &str)] = &[
+    ("h264_nvenc", "NVIDIA NVENC H.264", "h264", "NVIDIA"),
+    ("hevc_nvenc", "NVIDIA NVENC HEVC/H.265", "hevc", "NVIDIA"),
+    ("h264_qsv", "Intel QuickSync H.264", "h264", "Intel"),
+    ("h264_amf", "AMD AMF H.264", "h264", "AMD"),
+    (
+        "h264_videotoolbox",
+        "Apple VideoToolbox H.264",
+        "h264",
+        "Apple",
+    ),
+];
+
+pub async fn detect_hardware_capabilities<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> HardwareInfo {
     let cpu_cores = num_cpus::get();
-    let mut detected_gpus = Vec::new();
-    let mut available_encoders = Vec::new();
-    let mut gpu_vendor = None;
+    let listed = list_encoders(app).await;
+    let probes = HARDWARE_ENCODERS.iter().map(|encoder| {
+        let is_listed = listed.contains(encoder.0);
+        async move { (is_listed && can_encode(app, encoder.0).await).then_some(encoder) }
+    });
+    let usable: Vec<_> = futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
-    // Detect platform-specific GPU indicators
-    #[cfg(target_os = "linux")]
-    {
-        if std::path::Path::new("/dev/dri").exists() {
-            detected_gpus.push("VA-API Compatible Display Adapter".to_string());
-        }
-        if std::path::Path::new("/proc/driver/nvidia/version").exists() {
-            gpu_vendor = Some("NVIDIA".to_string());
-            detected_gpus.push("NVIDIA GPU (NVENC Supported)".to_string());
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Simple heuristic / fallback for Windows
-        detected_gpus.push("Windows Direct3D / MediaFoundation Adapter".to_string());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        detected_gpus.push("Apple VideoToolbox Framework".to_string());
-    }
-
-    // Try querying ffmpeg encoders if available on PATH or sidecar
-    let ffmpeg_output = if let Some(app) = app {
-        if let Ok(mut cmd) = get_binary_command(&app, "ffmpeg").await {
-            cmd.args(["-encoders"]);
-            crate::process::run(cmd, std::time::Duration::from_secs(5), 1024 * 1024, None)
-                .await
-                .ok()
-                .filter(|out| out.success)
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    let has_nvenc = ffmpeg_output.contains("h264_nvenc");
-    let has_qsv = ffmpeg_output.contains("h264_qsv");
-    let has_amf = ffmpeg_output.contains("h264_amf");
-    let has_videotoolbox = ffmpeg_output.contains("h264_videotoolbox");
-
-    if has_nvenc {
-        gpu_vendor = Some("NVIDIA".to_string());
-        available_encoders.push(EncoderProfile {
-            id: "h264_nvenc".to_string(),
-            name: "NVIDIA NVENC H.264".to_string(),
-            codec: "h264".to_string(),
+    let mut available_encoders: Vec<EncoderProfile> = usable
+        .iter()
+        .map(|(id, name, codec, vendor)| EncoderProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            codec: codec.to_string(),
             is_hardware: true,
-            description: "High-speed hardware encoding via NVIDIA GPU".to_string(),
-        });
-        available_encoders.push(EncoderProfile {
-            id: "hevc_nvenc".to_string(),
-            name: "NVIDIA NVENC HEVC/H.265".to_string(),
-            codec: "hevc".to_string(),
-            is_hardware: true,
-            description: "Next-gen compression using NVIDIA GPU acceleration".to_string(),
-        });
-    }
-
-    if has_qsv {
-        if gpu_vendor.is_none() {
-            gpu_vendor = Some("Intel".to_string());
-        }
-        available_encoders.push(EncoderProfile {
-            id: "h264_qsv".to_string(),
-            name: "Intel QuickSync H.264".to_string(),
-            codec: "h264".to_string(),
-            is_hardware: true,
-            description: "Hardware accelerated encoding via Intel QuickSync".to_string(),
-        });
-    }
-
-    if has_amf {
-        if gpu_vendor.is_none() {
-            gpu_vendor = Some("AMD".to_string());
-        }
-        available_encoders.push(EncoderProfile {
-            id: "h264_amf".to_string(),
-            name: "AMD AMF H.264".to_string(),
-            codec: "h264".to_string(),
-            is_hardware: true,
-            description: "Hardware accelerated encoding via AMD AMF".to_string(),
-        });
-    }
-
-    if has_videotoolbox {
-        if gpu_vendor.is_none() {
-            gpu_vendor = Some("Apple VideoToolbox".to_string());
-        }
-        available_encoders.push(EncoderProfile {
-            id: "h264_videotoolbox".to_string(),
-            name: "Apple VideoToolbox H.264".to_string(),
-            codec: "h264".to_string(),
-            is_hardware: true,
-            description: "Native hardware acceleration for Apple Silicon / Intel Mac".to_string(),
-        });
-    }
-
-    // Always provide multi-threaded software encoding fallback
+            description: format!("Fast encoding on the {vendor} graphics processor"),
+        })
+        .collect();
+    // Software encoding is always offered as the fallback.
     available_encoders.push(EncoderProfile {
         id: "libx264".to_string(),
-        name: format!("Multi-Threaded CPU (libx264 - {} cores)", cpu_cores),
+        name: format!("Multi-Threaded CPU (libx264 - {cpu_cores} cores)"),
         codec: "h264".to_string(),
         is_hardware: false,
         description: "Universal CPU software encoder. High compatibility and quality.".to_string(),
     });
-
     available_encoders.push(EncoderProfile {
         id: "libx265".to_string(),
-        name: format!("Multi-Threaded CPU (libx265 - {} cores)", cpu_cores),
+        name: format!("Multi-Threaded CPU (libx265 - {cpu_cores} cores)"),
         codec: "hevc".to_string(),
         is_hardware: false,
         description: "High-efficiency CPU software encoder for modern devices.".to_string(),
     });
 
-    let hw_supported = available_encoders.iter().any(|e| e.is_hardware);
-    let recommended_encoder = available_encoders
-        .iter()
-        .find(|encoder| encoder.is_hardware)
-        .map(|encoder| encoder.id.clone())
-        .unwrap_or_else(|| "libx264".to_string());
-
+    let mut detected_gpus: Vec<String> = Vec::new();
+    for (_, _, _, vendor) in &usable {
+        let name = format!("{vendor} video encoder");
+        if !detected_gpus.contains(&name) {
+            detected_gpus.push(name);
+        }
+    }
     HardwareInfo {
-        gpu_vendor,
-        hardware_acceleration_supported: hw_supported,
-        recommended_encoder,
+        gpu_vendor: usable.first().map(|(_, _, _, vendor)| vendor.to_string()),
+        hardware_acceleration_supported: !usable.is_empty(),
+        recommended_encoder: available_encoders[0].id.clone(),
         cpu_cores,
         available_encoders,
         detected_gpus,
     }
+}
+
+async fn list_encoders<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> String {
+    let Ok(mut command) = get_binary_command(app, "ffmpeg").await else {
+        return String::new();
+    };
+    command.args(["-hide_banner", "-encoders"]);
+    let output = crate::process::run(command, Duration::from_secs(5), 1024 * 1024, None).await;
+    match output {
+        Ok(output) if output.success => String::from_utf8_lossy(&output.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// FFmpeg lists every encoder it was built with, whether or not the machine has the chip or
+/// driver for it. Encoding a few frames is the only reliable check.
+async fn can_encode<R: tauri::Runtime>(app: &tauri::AppHandle<R>, encoder: &str) -> bool {
+    let Ok(mut command) = get_binary_command(app, "ffmpeg").await else {
+        return false;
+    };
+    command.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=256x256:r=10:d=0.5",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ]);
+    crate::process::run(command, Duration::from_secs(10), 1024 * 1024, None)
+        .await
+        .is_ok_and(|output| output.success)
 }

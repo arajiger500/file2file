@@ -26,6 +26,10 @@ pub fn map_technical_error(error: &str, _input_path: &str, target_format: &str) 
         return "PDF generation requires a LaTeX installation (like MiKTeX or TeX Live)."
             .to_string();
     }
+    if err_lower.contains("unknown input format") {
+        return "The installed Pandoc is too old to read this format. Please install Pandoc 3 or newer."
+            .to_string();
+    }
     if err_lower.contains("could not find data file") {
         return "Pandoc could not find a required resource file for this conversion.".to_string();
     }
@@ -66,10 +70,28 @@ pub fn map_technical_error(error: &str, _input_path: &str, target_format: &str) 
         return format!("{} is missing or could not be started. Please ensure it is correctly bundled or installed.", utility);
     }
 
-    // If no specific match, return a cleaned up version or the original if it looks okay
-    if error.len() > 200 {
-        return "An unexpected error occurred during conversion. The file might be corrupted or the settings are incompatible.".to_string();
-    }
+    shorten(error, 400)
+}
 
-    error.to_string()
+/// Engine output can run to megabytes. The first lines name the cause; the rest repeats it.
+pub fn shorten(error: &str, limit: usize) -> String {
+    let error = error.trim();
+    match error.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", error[..end].trim_end()),
+        None => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_engine_errors_keep_their_cause() {
+        let error = format!("Unsupported channel layout ş\n{}", "detail ".repeat(200));
+        let message = map_technical_error(&error, "in.wav", "ogg");
+        assert!(message.starts_with("Unsupported channel layout ş\ndetail"));
+        assert!(message.ends_with('…') && message.chars().count() <= 401);
+        assert_eq!(map_technical_error("short", "a", "b"), "short");
+    }
 }

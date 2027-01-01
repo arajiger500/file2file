@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::{collections::HashSet, path::PathBuf};
+use std::collections::HashSet;
 
 #[derive(Serialize)]
 pub struct InputFile {
@@ -19,9 +19,8 @@ pub async fn scan_inputs(paths: Vec<String>) -> Result<Vec<InputFile>, String> {
         let mut seen = HashSet::new();
         let mut visited = 0;
         for path in paths {
-            let root = PathBuf::from(path)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
+            // Engines reject the `\\?\` prefix that std's canonicalize adds on Windows.
+            let root = dunce::canonicalize(path).map_err(|e| e.to_string())?;
             if root.is_dir() {
                 let name = root
                     .file_name()

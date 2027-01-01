@@ -1,4 +1,4 @@
-use crate::process::{run, CommandOutput};
+use crate::process::{run, run_with, CommandOutput, Deadline, LineHandler};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -101,21 +101,40 @@ fn candidates<R: tauri::Runtime>(
     if let Ok(data) = app.path().app_data_dir() {
         paths.push((data.join("bin").join(&executable), "app_data"));
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
-            paths.push((dir.join(&executable), "system_path"));
-        }
+    let system = system_directories();
+    for dir in &system {
+        paths.push((dir.join(&executable), "system_path"));
     }
     // ImageMagick 6 on Linux is named convert. Never use Windows' unrelated convert.exe.
     #[cfg(not(windows))]
     if name == "magick" {
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
-                paths.push((dir.join("convert"), "system_path"));
-            }
+        for dir in &system {
+            paths.push((dir.join("convert"), "system_path"));
         }
     }
     paths
+}
+
+/// macOS starts Finder-launched apps with only /usr/bin:/bin:/usr/sbin:/sbin on PATH, so
+/// package-manager installs are invisible unless their directories are searched explicitly.
+#[cfg(target_os = "macos")]
+const PACKAGE_MANAGER_DIRECTORIES: &[&str] =
+    &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+#[cfg(not(target_os = "macos"))]
+const PACKAGE_MANAGER_DIRECTORIES: &[&str] = &[];
+
+fn system_directories() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut directories: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .chain(PACKAGE_MANAGER_DIRECTORIES.iter().map(PathBuf::from))
+    {
+        if !directories.contains(&dir) {
+            directories.push(dir);
+        }
+    }
+    directories
 }
 
 fn identity_matches(name: &str, output: &str) -> bool {
@@ -127,6 +146,23 @@ fn identity_matches(name: &str, output: &str) -> bool {
         "pdftotext" => output.starts_with("pdftotext version "),
         "pdftohtml" => output.starts_with("pdftohtml version "),
         _ => false,
+    }
+}
+
+/// Run the version command and confirm the executable is the engine it claims to be.
+async fn probe_executable(path: &Path, name: &str, flag: &str) -> Result<String, String> {
+    let mut command = Command::new(path);
+    command.arg(flag);
+    let output = run(command, Duration::from_secs(5), 64 * 1024, None).await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.success && identity_matches(name, combined.trim()) {
+        Ok(parse_version(combined.trim(), name))
+    } else {
+        Err("version probe failed or executable identity does not match.".into())
     }
 }
 
@@ -152,28 +188,15 @@ pub async fn probe_sidecar<R: tauri::Runtime>(
         if !path.is_file() {
             continue;
         }
-        let path = match path.canonicalize() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
+        // Run the path as found. Resolving symlinks changes argv[0], which breaks launchers
+        // that dispatch on it (snap, version-manager shims, multi-call binaries).
         status.path_or_sidecar = source.into();
         status.absolute_path = Some(path.to_string_lossy().into());
-        let mut command = Command::new(&path);
-        command.arg(flag);
-        match run(command, Duration::from_secs(5), 64 * 1024, None).await {
-            Ok(out) => {
-                let combined = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if out.success && identity_matches(name, combined.trim()) {
-                    status.available = true;
-                    status.version = Some(parse_version(combined.trim(), name));
-                    status.error = None;
-                } else {
-                    status.error = Some("Found but unusable: version probe failed or executable identity does not match.".into());
-                }
+        match probe_executable(&path, name, flag).await {
+            Ok(version) => {
+                status.available = true;
+                status.version = Some(version);
+                status.error = None;
             }
             Err(error) => status.error = Some(format!("Found but unusable: {error}")),
         }
@@ -183,10 +206,15 @@ pub async fn probe_sidecar<R: tauri::Runtime>(
     status
 }
 
-pub async fn get_binary_command<R: tauri::Runtime>(
+struct Engine {
+    path: PathBuf,
+    version: String,
+}
+
+async fn resolve_engine<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     name: &str,
-) -> Result<Command, String> {
+) -> Result<Engine, String> {
     if !ENGINES.contains(&name) {
         return Err("Unknown engine".into());
     }
@@ -199,29 +227,70 @@ pub async fn get_binary_command<R: tauri::Runtime>(
     if !status.available {
         return Err(format!("{name}: {}", status.error.unwrap_or_default()));
     }
-    Ok(Command::new(Path::new(
-        &status.absolute_path.ok_or("Engine path missing")?,
-    )))
+    Ok(Engine {
+        path: status.absolute_path.ok_or("Engine path missing")?.into(),
+        version: status.version.unwrap_or_default(),
+    })
 }
 
-pub async fn spawn_and_track_simple<R: tauri::Runtime>(
+pub async fn get_binary_command<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    state: &crate::AppState,
-    job_id: &str,
     name: &str,
+) -> Result<Command, String> {
+    Ok(Command::new(resolve_engine(app, name).await?.path))
+}
+
+/// Major and minor version of an installed engine, for choosing supported options.
+pub async fn engine_version<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    name: &str,
+) -> Result<(u32, u32), String> {
+    Ok(major_minor(&resolve_engine(app, name).await?.version))
+}
+
+fn major_minor(version: &str) -> (u32, u32) {
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    let mut next = || parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    (next(), next())
+}
+
+pub struct EngineRun {
+    name: &'static str,
     args: Vec<String>,
-) -> Result<CommandOutput, String> {
-    state.check(job_id)?;
-    let mut command = get_binary_command(app, name).await?;
-    state.check(job_id)?;
-    let image_policy = if name == "magick" {
-        let directory = tempfile::Builder::new()
-            .prefix("file2file-magick-policy-")
-            .tempdir()
-            .map_err(|e| format!("Cannot create ImageMagick policy directory: {e}"))?;
-        std::fs::write(
-            directory.path().join("policy.xml"),
-            r#"<policymap>
+    current_dir: Option<PathBuf>,
+    deadline: Deadline,
+    on_line: Option<LineHandler>,
+}
+
+impl EngineRun {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            args: Vec::new(),
+            current_dir: None,
+            deadline: Deadline::Total(Duration::from_secs(3600)),
+            on_line: None,
+        }
+    }
+    pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+    pub fn current_dir(mut self, directory: &Path) -> Self {
+        self.current_dir = Some(directory.to_path_buf());
+        self
+    }
+    pub fn deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = deadline;
+        self
+    }
+    pub fn on_line(mut self, handler: LineHandler) -> Self {
+        self.on_line = Some(handler);
+        self
+    }
+}
+
+const IMAGE_POLICY: &str = r#"<policymap>
   <policy domain="resource" name="memory" value="512MiB"/>
   <policy domain="resource" name="map" value="1GiB"/>
   <policy domain="resource" name="disk" value="2GiB"/>
@@ -235,21 +304,48 @@ pub async fn spawn_and_track_simple<R: tauri::Runtime>(
   <policy domain="coder" rights="none" pattern="HTTPS"/>
   <policy domain="coder" rights="none" pattern="URL"/>
   <policy domain="path" rights="none" pattern="@*"/>
-</policymap>"#,
-        )
-        .map_err(|e| format!("Cannot write ImageMagick policy: {e}"))?;
+</policymap>"#;
+
+pub async fn run_engine<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+    job_id: &str,
+    engine: EngineRun,
+) -> Result<CommandOutput, String> {
+    state.check(job_id)?;
+    let mut command = get_binary_command(app, engine.name).await?;
+    state.check(job_id)?;
+    let image_policy = if engine.name == "magick" {
+        let directory = tempfile::Builder::new()
+            .prefix("file2file-magick-policy-")
+            .tempdir()
+            .map_err(|e| format!("Cannot create ImageMagick policy directory: {e}"))?;
+        std::fs::write(directory.path().join("policy.xml"), IMAGE_POLICY)
+            .map_err(|e| format!("Cannot write ImageMagick policy: {e}"))?;
         command.env("MAGICK_CONFIGURE_PATH", directory.path());
         command.env("MAGICK_TEMPORARY_PATH", directory.path());
         Some(directory)
     } else {
         None
     };
-    command.args(args);
-    let result = run(
+    if engine.name == "pandoc" {
+        // Conversion is local. Point Pandoc's HTTP client at a closed port so that a
+        // document can never make it contact a server.
+        for variable in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            command.env(variable, "http://127.0.0.1:9");
+        }
+        command.env_remove("no_proxy").env_remove("NO_PROXY");
+    }
+    if let Some(directory) = engine.current_dir {
+        command.current_dir(directory);
+    }
+    command.args(engine.args);
+    let result = run_with(
         command,
-        Duration::from_secs(3600),
+        engine.deadline,
         4 * 1024 * 1024,
         Some(state.subscribe(job_id)?),
+        engine.on_line,
     )
     .await;
     drop(image_policy);
@@ -360,5 +456,29 @@ mod tests {
             parse_version("ImageMagick 7.1.1-15 Q16-HDRI...", "magick"),
             "7.1.1-15"
         );
+        assert_eq!(major_minor("2.9.2.1"), (2, 9));
+        assert_eq!(major_minor("3.5"), (3, 5));
+        assert_eq!(major_minor("unknown"), (0, 0));
+    }
+
+    /// Launchers such as snap resolve every command to one binary and dispatch on its name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engines_installed_as_dispatching_symlinks_are_usable() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let dispatcher = bin.path().join("dispatcher");
+        let script = "#!/bin/sh\necho \"$(basename \"$0\") version 1.2.3\"\n";
+        std::fs::write(&dispatcher, script).unwrap();
+        std::fs::set_permissions(&dispatcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = bin.path().join("pdftohtml");
+        std::os::unix::fs::symlink(&dispatcher, &link).unwrap();
+        assert_eq!(
+            probe_executable(&link, "pdftohtml", "-v").await.unwrap(),
+            "1.2.3"
+        );
+        assert!(probe_executable(&dispatcher, "pdftohtml", "-v")
+            .await
+            .is_err());
     }
 }

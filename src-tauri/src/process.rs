@@ -1,7 +1,7 @@
 //! Bounded, cancellable process execution. No shell parsing or inherited stdin.
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -71,7 +71,53 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
 }
 
-async fn read_bounded(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>, String> {
+impl CommandOutput {
+    pub fn error_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).trim().to_string()
+    }
+}
+
+/// When a running engine is considered stuck.
+#[derive(Debug, Clone, Copy)]
+pub enum Deadline {
+    /// Limit for the whole run.
+    Total(Duration),
+    /// Limit since the engine last wrote anything. Long encodes report progress, so they
+    /// may legitimately run for hours.
+    Idle(Duration),
+}
+
+pub type LineHandler = Box<dyn FnMut(&str) + Send>;
+
+struct Activity(std::sync::Mutex<tokio::time::Instant>);
+
+impl Activity {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(tokio::time::Instant::now()))
+    }
+    fn touch(&self) {
+        *self.0.lock().unwrap() = tokio::time::Instant::now();
+    }
+    async fn expired(&self, deadline: Deadline) {
+        let started = tokio::time::Instant::now();
+        loop {
+            let at = match deadline {
+                Deadline::Total(limit) => started + limit,
+                Deadline::Idle(limit) => *self.0.lock().unwrap() + limit,
+            };
+            if tokio::time::Instant::now() >= at {
+                return;
+            }
+            tokio::time::sleep_until(at).await;
+        }
+    }
+}
+
+async fn read_bounded(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+    activity: &Activity,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -79,11 +125,46 @@ async fn read_bounded(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Result<
         if n == 0 {
             return Ok(bytes);
         }
+        activity.touch();
         if bytes.len() + n > limit {
             return Err("Engine output exceeded capture limit".into());
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
+}
+
+/// Diagnostics must never abort a healthy conversion: keep only the most recent output.
+async fn read_tail(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+    activity: &Activity,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        activity.touch();
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() > limit {
+            bytes.drain(..bytes.len() - limit / 2);
+        }
+    }
+}
+
+async fn read_lines(
+    pipe: impl AsyncRead + Unpin,
+    activity: &Activity,
+    mut handler: LineHandler,
+) -> Result<Vec<u8>, String> {
+    let mut lines = BufReader::new(pipe).lines();
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        activity.touch();
+        handler(&line);
+    }
+    Ok(Vec::new())
 }
 
 pub async fn cancelled(receiver: &mut watch::Receiver<bool>) {
@@ -110,10 +191,21 @@ impl Drop for ProcessGroup {
 }
 
 pub async fn run(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     limit: usize,
+    cancellation: Option<watch::Receiver<bool>>,
+) -> Result<CommandOutput, String> {
+    run_with(command, Deadline::Total(timeout), limit, cancellation, None).await
+}
+
+/// Like [`run`], but optionally hands each stdout line to `on_line` instead of capturing it.
+pub async fn run_with(
+    mut command: Command,
+    deadline: Deadline,
+    limit: usize,
     mut cancellation: Option<watch::Receiver<bool>>,
+    on_line: Option<LineHandler>,
 ) -> Result<CommandOutput, String> {
     if cancellation.as_ref().is_some_and(|r| *r.borrow()) {
         return Err("Conversion cancelled".into());
@@ -142,14 +234,20 @@ pub async fn run(
             None => std::future::pending::<()>().await,
         }
     };
+    let activity = Activity::new();
     let result = tokio::select! {
         biased;
         _ = cancel => Err("Conversion cancelled".into()),
-        _ = tokio::time::sleep(timeout) => Err("Engine timed out".into()),
+        _ = activity.expired(deadline) => Err("Engine timed out".into()),
         output = async {
             let (stdout, stderr, status) = tokio::try_join!(
-                read_bounded(stdout, limit),
-                read_bounded(stderr, limit),
+                async {
+                    match on_line {
+                        Some(handler) => read_lines(stdout, &activity, handler).await,
+                        None => read_bounded(stdout, limit, &activity).await,
+                    }
+                },
+                read_tail(stderr, limit, &activity),
                 async { child.wait().await.map_err(|e| e.to_string()) },
             )?;
             Ok(CommandOutput { success: status.success(), stdout, stderr })
@@ -171,8 +269,50 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn bounded_reader_rejects_excess_output() {
-        assert!(read_bounded(&b"12345"[..], 4).await.is_err());
-        assert_eq!(read_bounded(&b"1234"[..], 4).await.unwrap(), b"1234");
+        let activity = Activity::new();
+        assert!(read_bounded(&b"12345"[..], 4, &activity).await.is_err());
+        assert_eq!(
+            read_bounded(&b"1234"[..], 4, &activity).await.unwrap(),
+            b"1234"
+        );
+    }
+    #[tokio::test]
+    async fn noisy_diagnostics_keep_the_latest_output() {
+        let noise = format!("{}final error", "x".repeat(100_000));
+        let tail = read_tail(noise.as_bytes(), 1024, &Activity::new())
+            .await
+            .unwrap();
+        assert!(tail.len() <= 1024);
+        assert!(tail.ends_with(b"final error"));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_deadline_allows_long_runs_that_report_progress() {
+        let script = |body: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", body]);
+            command
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let idle = Deadline::Idle(Duration::from_millis(600));
+        let output = run_with(
+            script("for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 0.1; done"),
+            idle,
+            1024,
+            None,
+            Some(Box::new(move |line| {
+                sink.lock().unwrap().push(line.to_string())
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(output.success);
+        assert_eq!(seen.lock().unwrap().len(), 8);
+        let error = run_with(script("echo start; sleep 30"), idle, 1024, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"));
     }
     #[cfg(unix)]
     #[tokio::test]

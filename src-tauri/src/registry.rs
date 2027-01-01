@@ -1,5 +1,6 @@
 use crate::formats::FileCategory;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversionCapability {
@@ -23,9 +24,6 @@ pub enum ConversionEngine {
     Pandoc,
     Poppler, // pdftotext, pdftohtml
     RustNative,
-    BrowserCanvas,
-    BrowserJsPDF,
-    BrowserText,
 }
 
 impl std::fmt::Display for ConversionEngine {
@@ -36,23 +34,49 @@ impl std::fmt::Display for ConversionEngine {
             ConversionEngine::Pandoc => "Pandoc",
             ConversionEngine::Poppler => "Poppler (Poppler-utils)",
             ConversionEngine::RustNative => "Rust-Native",
-            ConversionEngine::BrowserCanvas => "Canvas-API",
-            ConversionEngine::BrowserJsPDF => "jsPDF-Core",
-            ConversionEngine::BrowserText => "Text-Engine",
         };
         write!(f, "{}", s)
     }
 }
 
+/// Map spellings of the same format to the one the registry uses.
+pub fn canonical_extension(extension: &str) -> String {
+    let extension = extension.to_lowercase();
+    match extension.as_str() {
+        "jpeg" | "jpe" | "jfif" => "jpg",
+        "tif" => "tiff",
+        "htm" | "xhtml" => "html",
+        "markdown" | "mdown" | "mkd" => "md",
+        "text" => "txt",
+        "yml" => "yaml",
+        "aif" | "aifc" => "aiff",
+        "oga" => "ogg",
+        "m4b" => "m4a",
+        "mpe" | "mpg" => "mpeg",
+        "m2ts" | "mts" => "ts",
+        "sqlite3" | "db3" => "sqlite",
+        "ical" => "ics",
+        "directory" => "folder",
+        other => other,
+    }
+    .to_string()
+}
+
 pub struct Registry;
 
 impl Registry {
+    fn all() -> &'static [ConversionCapability] {
+        static ALL: OnceLock<Vec<ConversionCapability>> = OnceLock::new();
+        ALL.get_or_init(Self::get_all_capabilities)
+    }
+
     pub fn get_all_capabilities() -> Vec<ConversionCapability> {
         let mut caps = Vec::new();
 
         // --- VIDEO ---
         let video_exts = [
             "mp4", "webm", "mkv", "mov", "avi", "flv", "wmv", "m4v", "ts", "3gp", "ogv", "vob",
+            "mpeg", "gif",
         ];
         let video_targets = [
             "mp4", "webm", "mkv", "mov", "avi", "gif", "mp3", "wav", "flac", "srt",
@@ -60,6 +84,10 @@ impl Registry {
         for &from in &video_exts {
             for &to in &video_targets {
                 if from == to {
+                    continue;
+                }
+                // Animated images carry neither sound nor subtitles.
+                if from == "gif" && ["mp3", "wav", "flac", "srt"].contains(&to) {
                     continue;
                 }
                 let is_audio = ["mp3", "wav", "flac"].contains(&to);
@@ -158,7 +186,7 @@ impl Registry {
 
         // --- IMAGE / VECTOR ---
         let image_exts = [
-            "png", "jpg", "jpeg", "webp", "bmp", "tiff", "ico", "tga", "psd", "svg",
+            "png", "jpg", "webp", "bmp", "tiff", "ico", "tga", "psd", "svg", "gif",
         ];
         let image_targets = ["webp", "png", "jpg", "ico", "bmp", "tiff", "tga", "pdf"];
         for &from in &image_exts {
@@ -166,14 +194,11 @@ impl Registry {
                 if from == to {
                     continue;
                 }
-                if from == "jpeg" && to == "jpg" {
-                    continue;
-                }
-                if from == "jpg" && to == "jpeg" {
+                let is_gif = from == "gif";
+                if is_gif && !["webp", "png", "jpg"].contains(&to) {
                     continue;
                 }
 
-                let is_raw = ["raw", "cr2", "nef", "arw", "dng"].contains(&from);
                 let engine = ConversionEngine::ImageMagick;
                 let sidecar = "magick";
 
@@ -185,6 +210,8 @@ impl Registry {
                     to_ext: to.to_string(),
                     category: if is_vector {
                         FileCategory::Vector
+                    } else if is_gif {
+                        FileCategory::Video
                     } else {
                         FileCategory::Image
                     },
@@ -192,8 +219,6 @@ impl Registry {
                     sidecar_requirement: Some(sidecar.to_string()),
                     subcategory: if is_vector {
                         "Vector Rasterization".to_string()
-                    } else if is_raw {
-                        "RAW Processing".to_string()
                     } else {
                         "Image Processing".to_string()
                     },
@@ -207,11 +232,7 @@ impl Registry {
                     } else {
                         vec!["General Use".to_string()]
                     },
-                    fidelity_note: if is_raw {
-                        Some(
-                            "Extracts embedded preview or decodes via secondary engine".to_string(),
-                        )
-                    } else if to == "ico" {
+                    fidelity_note: if to == "ico" {
                         Some("Generates multi-resolution icon (16px to 256px)".to_string())
                     } else if to == "jpg" {
                         Some("Transparency is flattened to white background".to_string())
@@ -277,7 +298,8 @@ impl Registry {
 
         // --- DATA ---
         let data_exts = [
-            "csv", "json", "xlsx", "yaml", "xml", "toml", "sqlite", "db", "bib", "ics", "log",
+            "csv", "tsv", "json", "xlsx", "yaml", "xml", "toml", "sqlite", "db", "bib", "ics",
+            "log",
         ];
         let data_targets = ["json", "csv", "yaml", "toml", "xml", "xlsx", "sql"];
         for &from in &data_exts {
@@ -289,8 +311,7 @@ impl Registry {
                 if ["log", "bib", "ics", "sqlite", "db"].contains(&from) && to != "json" {
                     continue;
                 }
-                // Only csv and sqlite/db can export to sql
-                if to == "sql" && from != "csv" {
+                if to == "sql" && !["csv", "tsv"].contains(&from) {
                     continue;
                 }
 
@@ -324,8 +345,8 @@ impl Registry {
             limitations: vec![],
         });
 
-        // Compression: tar, gz, tgz, folder/directory to zip
-        let archivable = ["tar", "gz", "tgz", "directory", "folder"];
+        // Compression: tar, gz, tgz and folders to zip
+        let archivable = ["tar", "gz", "tgz", "folder"];
         for from in archivable {
             caps.push(ConversionCapability {
                 from_ext: from.to_string(),
@@ -345,18 +366,55 @@ impl Registry {
     }
 
     pub fn get_compatible_targets(input_ext: &str) -> Vec<ConversionCapability> {
-        let all = Self::get_all_capabilities();
-        let input_ext = input_ext.to_lowercase();
-        all.into_iter()
-            .filter(|c| c.from_ext == input_ext)
-            .collect()
+        let from = canonical_extension(input_ext);
+        let routes = Self::all().iter().filter(|c| c.from_ext == from);
+        routes.cloned().collect()
+    }
+
+    /// The route for a pair of formats, or none when it is unsupported.
+    pub fn find(input_ext: &str, target_ext: &str) -> Option<ConversionCapability> {
+        let (from, to) = (canonical_extension(input_ext), target_ext.to_lowercase());
+        Self::all()
+            .iter()
+            .find(|c| c.from_ext == from && c.to_ext == to)
+            .cloned()
     }
 
     pub fn is_supported(input_ext: &str, target_ext: &str) -> bool {
-        let from = input_ext.to_lowercase();
-        let to = target_ext.to_lowercase();
-        Self::get_compatible_targets(&from)
-            .iter()
-            .any(|c| c.to_ext == to)
+        Self::find(input_ext, target_ext).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_spellings_reach_the_same_routes() {
+        for (alias, target) in [
+            ("JPEG", "png"),
+            ("tif", "jpg"),
+            ("htm", "docx"),
+            ("yml", "json"),
+            ("mpg", "mp4"),
+            ("sqlite3", "json"),
+            ("directory", "zip"),
+        ] {
+            assert!(Registry::is_supported(alias, target), "{alias} to {target}");
+        }
+        assert!(!Registry::is_supported("jpeg", "jpg"));
+    }
+
+    #[test]
+    fn every_pair_of_formats_has_one_route() {
+        let mut seen = std::collections::HashSet::new();
+        for route in Registry::all() {
+            assert!(
+                seen.insert((&route.from_ext, &route.to_ext)),
+                "{} to {} is listed twice",
+                route.from_ext,
+                route.to_ext
+            );
+        }
     }
 }

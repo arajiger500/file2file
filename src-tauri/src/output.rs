@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn rename_directory_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -53,6 +53,98 @@ fn rename_directory_noreplace(source: &Path, destination: &Path) -> io::Result<(
     }
 }
 
+/// Give an input a predictable name inside the private workspace, without copying if possible.
+/// Engines then never have to parse a user-chosen path.
+pub fn stage_input(input: &Path, work_dir: &Path, extension: &str) -> Result<String, String> {
+    let name = format!("input.{extension}");
+    let staged = work_dir.join(&name);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(input, &staged);
+    #[cfg(windows)]
+    let linked = fs::hard_link(input, &staged);
+    if linked.is_err() {
+        fs::copy(input, &staged).map_err(|e| format!("Cannot stage input: {e}"))?;
+    }
+    Ok(name)
+}
+
+/// Claim `destination` without replacing anything, preferring an atomic hard link.
+fn place_file_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    match fs::hard_link(source, destination) {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+            ) =>
+        {
+            place_file_without_links(source, destination)
+        }
+        result => result,
+    }
+}
+
+/// FAT/exFAT drives and many network shares have no hard links.
+fn place_file_without_links(source: &Path, destination: &Path) -> io::Result<()> {
+    match rename_noreplace(source, destination) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => (),
+        result => return result,
+    }
+    // create_new is atomic everywhere, so an existing file still cannot be replaced.
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let copied = fs::File::open(source)
+        .and_then(|mut input| io::copy(&mut input, &mut output))
+        .and_then(|_| output.sync_all());
+    if copied.is_err() {
+        drop(output);
+        let _ = fs::remove_file(destination);
+    }
+    copied
+}
+
+fn place_directory_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    match rename_noreplace(source, destination) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            move_directory_contents(source, destination)
+        }
+        result => result,
+    }
+}
+
+/// Fallback for filesystems without an atomic no-replace rename: create_dir claims the name.
+fn move_directory_contents(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        fs::rename(entry.path(), destination.join(entry.file_name()))?;
+    }
+    fs::remove_dir(source)
+}
+
+fn output_path(root: &Path, stem: &str, extension: &str, index: usize) -> PathBuf {
+    let suffix = if index == 0 {
+        String::new()
+    } else {
+        format!("_{index}")
+    };
+    root.join(if extension == "folder" {
+        format!("{stem}_extracted{suffix}")
+    } else {
+        format!("{stem}_converted{suffix}.{extension}")
+    })
+}
+
+/// The existing output that a non-replacing policy would stop at, so that hours of work are
+/// not spent on a result that cannot be published. Publication still decides atomically.
+pub fn existing_output(root: &Path, stem: &str, extension: &str) -> Option<PathBuf> {
+    let path = output_path(root, stem, extension, 0);
+    fs::symlink_metadata(&path).is_ok().then_some(path)
+}
+
+pub const ALREADY_EXISTS: &str = "Output already exists. Choose auto-rename, skip or overwrite.";
+
 /// Publish a completed artifact in the same filesystem. Never copy over a live destination.
 pub fn publish(
     source: &Path,
@@ -80,17 +172,7 @@ pub fn publish(
             .map_err(|e| format!("Cannot flush output: {e}"))?;
     }
     for index in 0..10_000 {
-        let suffix = if index == 0 {
-            String::new()
-        } else {
-            format!("_{index}")
-        };
-        let name = if directory {
-            format!("{stem}_extracted{suffix}")
-        } else {
-            format!("{stem}_converted{suffix}.{extension}")
-        };
-        let dest = root.join(name);
+        let dest = output_path(root, stem, extension, index);
         if matches!(policy, CollisionPolicy::Overwrite) {
             if directory {
                 return Err("Replacing extracted folders is disabled. Choose auto-rename to preserve existing contents.".into());
@@ -108,20 +190,16 @@ pub fn publish(
             return Ok((dest, false));
         }
         let result = if directory {
-            rename_directory_noreplace(source, &dest)
+            place_directory_noreplace(source, &dest)
         } else {
-            fs::hard_link(source, &dest)
+            place_file_noreplace(source, &dest)
         };
         match result {
             Ok(()) => return Ok((dest, false)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match policy {
                 CollisionPolicy::AutoRename => continue,
                 CollisionPolicy::Skip => return Ok((dest, true)),
-                _ => {
-                    return Err(
-                        "Output already exists. Choose auto-rename, skip or overwrite.".into(),
-                    )
-                }
+                _ => return Err(ALREADY_EXISTS.into()),
             },
             Err(e) => return Err(format!("Cannot publish output safely: {e}")),
         }
@@ -185,6 +263,30 @@ mod tests {
             fs::read_to_string(dir.path().join("name_converted.txt")).unwrap(),
             "complete"
         );
+    }
+    #[test]
+    fn filesystems_without_hard_links_still_publish_without_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("work");
+        let taken = dir.path().join("taken");
+        let free = dir.path().join("free");
+        fs::write(&source, "new").unwrap();
+        fs::write(&taken, "original").unwrap();
+        let error = place_file_without_links(&source, &taken).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "original");
+        place_file_without_links(&source, &free).unwrap();
+        assert_eq!(fs::read_to_string(&free).unwrap(), "new");
+
+        let folder = dir.path().join("folder");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/file"), "x").unwrap();
+        let moved = dir.path().join("moved");
+        move_directory_contents(&folder, &moved).unwrap();
+        assert_eq!(fs::read_to_string(moved.join("nested/file")).unwrap(), "x");
+        assert!(!folder.exists());
+        fs::create_dir(&folder).unwrap();
+        assert!(move_directory_contents(&folder, &moved).is_err());
     }
     #[test]
     fn extraction_never_replaces_an_existing_directory() {
