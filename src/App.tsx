@@ -120,6 +120,9 @@ export function App() {
         } catch {}
     }, [history]);
 
+    // Progress updates replace `files` constantly; only its set of extensions matters here.
+    const extensionKey = Array.from(new Set(files.map(file => file.extension.toLowerCase()))).sort().join("|");
+
     // A mixed batch may only choose targets supported by every selected source.
     // Request sequencing prevents a slow lookup for an older selection from winning.
     useEffect(() => {
@@ -132,13 +135,19 @@ export function App() {
         }
         setFormatsLoading(true);
         setFormatError(null);
-        const extensions = Array.from(new Set(files.map(file => file.extension.toLowerCase())));
+        const extensions = extensionKey.split("|");
         void Promise.all(extensions.map(extension => api.getCompatibleTargets(extension)))
             .then(formatGroups => {
                 if (requestId !== formatRequestRef.current) return;
                 const commonFormats = intersectFormatGroups(formatGroups);
                 setAvailableFormats(commonFormats);
-                if (commonFormats.length === 0) {
+                const unsupported = extensions.filter((_, index) => formatGroups[index].length === 0);
+                if (unsupported.length > 0) {
+                    const names = unsupported.map(extension => extension ? `.${extension}` : "no extension").join(", ");
+                    setFormatError(isTauri()
+                        ? `Unsupported input (${names}). Remove these files to continue.`
+                        : `The browser version cannot convert this input (${names}). Use the desktop app for it.`);
+                } else if (commonFormats.length === 0) {
                     setFormatError("These files do not share a safe output format. Split them into compatible batches.");
                 }
             })
@@ -151,10 +160,11 @@ export function App() {
             .finally(() => {
                 if (requestId === formatRequestRef.current) setFormatsLoading(false);
             });
-    }, [files]);
+    }, [extensionKey, files.length === 0]);
 
     const handleAddFiles = (newFiles: FileItem[]) => {
         if (newFiles.length === 0) return;
+        setSystemError(null);
         setFiles(prev => [...prev, ...newFiles.filter(n => !prev.some(f => f.path === n.path))].slice(0, 256));
     };
 
@@ -168,6 +178,9 @@ export function App() {
             setIsDiagnosticOpen(true);
             return;
         }
+        // Statuses belong to the previous target; keeping them would show this one as finished.
+        setFiles(prev => prev.map(file => ({ ...file, status: "pending", result: undefined })));
+        setSystemError(null);
         setSelectedFormatOption(format);
         setCurrentStep("convert-box");
     };

@@ -39,6 +39,13 @@ export const api = {
         invokeTauri<ConversionResult>("start_conversion", { request }),
     cancelJob: (jobId: string) =>
         invokeTauri<void>("cancel_job", { jobId }),
+    /** Report how far running jobs have come, from 0 to 1. Only the desktop engines measure this. */
+    onProgress: async (handler: (jobId: string, fraction: number) => void): Promise<() => void> => {
+        if (!isTauri()) return () => undefined;
+        const { listen } = await import("@tauri-apps/api/event");
+        return listen<{ job_id: string; fraction: number }>("conversion-progress", ({ payload }) =>
+            handler(payload.job_id, payload.fraction));
+    },
     showInFolder: (path: string) => invokeTauri<void>("show_in_folder", { path }),
     chooseOutputDirectory: async (): Promise<string | null> => {
         if (!isTauri()) return null;

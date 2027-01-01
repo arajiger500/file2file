@@ -42,6 +42,19 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
     const isCancelledRef = useRef<boolean>(false);
     const blobUrlsRef = useRef<Set<string>>(new Set());
     const reportCopiedTimerRef = useRef<number | null>(null);
+    const jobFilesRef = useRef<Map<string, string>>(new Map());
+    const [fractions, setFractions] = useState<Record<string, number>>({});
+
+    useEffect(() => {
+        let disposed = false;
+        let stop: (() => void) | undefined;
+        void api.onProgress((jobId, fraction) => {
+            const fileId = jobFilesRef.current.get(jobId);
+            if (fileId) setFractions(prev => ({ ...prev, [fileId]: fraction }));
+        }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; })
+            .catch(error => console.warn("Progress is unavailable:", error));
+        return () => { disposed = true; stop?.(); };
+    }, []);
 
     useEffect(() => () => {
         blobUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
@@ -100,7 +113,8 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
     const successfulCount = results.filter(r => r.success).length;
     const cancelledCount = results.filter(r => !r.success && r.error?.toLowerCase().includes("cancelled")).length;
     const failedCount = results.filter(r => !r.success && !r.error?.toLowerCase().includes("cancelled")).length;
-    const progress = files.length > 0 ? (completedCount / files.length) * 100 : 0;
+    const activeFraction = files.reduce((sum, f) => sum + (f.status === "converting" ? fractions[f.id] || 0 : 0), 0);
+    const progress = files.length > 0 ? ((completedCount + activeFraction) / files.length) * 100 : 0;
     const preflightReadyCount = preflightItems.filter(item => item.result.is_valid).length;
     const preflightBlockedCount = preflightItems.length - preflightReadyCount;
     const preflightWarningCount = preflightItems.reduce((count, item) => count + item.result.warnings.length, 0);
@@ -126,7 +140,17 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
         setIsConverting(true);
         isCancelledRef.current = false;
         activeJobIdsRef.current.clear();
-        setStartTime(Date.now());
+        const startedAt = Date.now();
+        setStartTime(startedAt);
+        setElapsedTime(0);
+        const finish = () => {
+            setElapsedTime(Date.now() - startedAt);
+            setIsConverting(false);
+            setIsCancelling(false);
+            setActiveWorkerCount(0);
+            setFractions({});
+            runningRef.current = false;
+        };
 
         const validatedQueue: FileItem[] = [];
         const terminalPaths = new Set<string>();
@@ -172,10 +196,8 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                         file.result,
                     ));
                 }
-                setIsConverting(false);
-                setIsCancelling(false);
-                runningRef.current = false;
                 activeJobIdsRef.current.delete(validationJobId);
+                finish();
                 return;
             }
             activeJobIdsRef.current.delete(validationJobId);
@@ -218,9 +240,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                     ...cancelled,
                 ]);
             }
-            setIsConverting(false);
-            runningRef.current = false;
-            setIsCancelling(false);
+            finish();
             return;
         }
 
@@ -245,6 +265,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
             onUpdateFileStatus(file.id, "converting");
             const jobId = crypto.randomUUID();
             activeJobIdsRef.current.add(jobId);
+            jobFilesRef.current.set(jobId, file.id);
             setActiveWorkerCount(prev => prev + 1);
 
             try {
@@ -282,6 +303,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                 return fail;
             } finally {
                 activeJobIdsRef.current.delete(jobId);
+                jobFilesRef.current.delete(jobId);
                 setActiveWorkerCount(prev => Math.max(0, prev - 1));
             }
         };
@@ -307,10 +329,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                 ...cancelled,
             ]);
         }
-        runningRef.current = false;
-        setIsCancelling(false);
-        setIsConverting(false);
-        setActiveWorkerCount(0);
+        finish();
     };
 
     const handleRun = () => {
@@ -453,7 +472,7 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                                 <h2 className="text-[22px] font-semibold text-text-primary tracking-tight">
                                     Convert to {format.extension.toUpperCase()}
                                 </h2>
-                                <p className="text-[13px] text-text-secondary">{files.length} files queued</p>
+                                <p className="text-[13px] text-text-secondary">{files.length} file{files.length === 1 ? "" : "s"} queued</p>
                             </div>
 
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 p-5 bg-surface border border-border rounded-lg">
@@ -578,16 +597,16 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                     ) : (
                         <div className="space-y-6 flex-1 flex flex-col min-h-0">
                             {/* Completion Header */}
-                            <div className="flex items-center justify-between">
+                            <div className="flex flex-wrap items-center justify-between gap-4">
                                 <div className="space-y-1">
                                     <h2 className="text-[22px] font-semibold text-text-primary tracking-tight">
-                                        {cancelledCount > 0 ? "Batch stopped" : "Conversion complete"}
+                                        {cancelledCount > 0 ? "Batch stopped" : successfulCount > 0 ? "Conversion complete" : "Conversion failed"}
                                     </h2>
                                     <p className="text-[13px] text-text-secondary">
                                         {successfulCount} successful · {failedCount} failed{cancelledCount > 0 ? ` · ${cancelledCount} cancelled` : ""} · {(elapsedTime / 1000).toFixed(1)}s total
                                     </p>
                                 </div>
-                                <div className="flex gap-2">
+                                <div className="flex gap-2 whitespace-nowrap">
                                     <button onClick={handleCopyReport} className="btn-secondary flex items-center gap-1.5">
                                         <ClipboardCopy className="w-3.5 h-3.5" />
                                         <span>{reportCopied ? "Copied" : "Copy report"}</span>
@@ -655,16 +674,18 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                                                         )}
                                                     </>
                                                 ) : (
-                                                    <div className="text-tiny font-mono text-error uppercase truncate max-w-md">{res.error}</div>
+                                                    <div className="text-tiny font-mono text-error whitespace-normal break-words line-clamp-3 max-w-md" title={res.error}>{res.error}</div>
                                                 )}
                                             </div>
                                         </div>
                                         <div className="flex gap-2">
                                             {res.success ? (
                                                 <>
-                                                    <button onClick={() => downloadFile(res)} className="p-2 text-text-muted hover:text-text-primary hover:bg-surface-raised rounded transition-colors" title="Download">
-                                                        <Download className="w-4 h-4" />
-                                                    </button>
+                                                    {res.download_url && (
+                                                        <button onClick={() => downloadFile(res)} className="p-2 text-text-muted hover:text-text-primary hover:bg-surface-raised rounded transition-colors" title="Download">
+                                                            <Download className="w-4 h-4" />
+                                                        </button>
+                                                    )}
                                                     {isTauri() && res.output_path && (
                                                         <button onClick={() => handleShowInFolder(res.output_path)} className="p-2 text-text-muted hover:text-text-primary hover:bg-surface-raised rounded transition-colors" title="Show in folder">
                                                             <ExternalLink className="w-4 h-4" />
@@ -699,7 +720,10 @@ export const ConversionStudio: React.FC<ConversionStudioProps> = ({
                                 : readiness?.is_valid
                                     ? readiness.warnings.length > 0 ? "warning" : "ready"
                                     : "blocked";
-                            const displayStatus = f.status === "pending" && !isConverting ? pendingLabel : f.status;
+                            const fraction = fractions[f.id];
+                            const displayStatus = f.status === "pending" && !isConverting ? pendingLabel
+                                : f.status === "converting" && fraction !== undefined ? `${Math.round(fraction * 100)}%`
+                                : f.status;
                             return <div key={f.id} className="px-4 py-3 flex items-center justify-between transition-colors" title={readiness?.error || readiness?.warnings.join("\n") || undefined}>
                                 <div className="flex items-center gap-2.5 truncate">
                                     <div className={`w-1.5 h-1.5 rounded-full ${

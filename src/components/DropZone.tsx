@@ -15,13 +15,13 @@ interface DropZoneProps {
 const detectCategory = (ext: string): FileCategory => {
     const e = ext.toLowerCase();
 
-    if (["mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "m4v", "ts", "3gp", "ogv", "vob", "gif"].includes(e)) return "video";
-    if (["mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "wma", "aiff"].includes(e)) return "audio";
-    if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "tiff", "ico", "heic", "tga", "psd"].includes(e)) return "image";
-    if (["pdf", "docx", "doc", "md", "html", "txt", "epub", "rtf", "odt"].includes(e)) return "document";
+    if (["mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "m4v", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "ogv", "vob", "gif"].includes(e)) return "video";
+    if (["mp3", "wav", "flac", "aac", "ogg", "oga", "m4a", "m4b", "opus", "wma", "aif", "aiff"].includes(e)) return "audio";
+    if (["png", "jpg", "jpeg", "jfif", "webp", "bmp", "avif", "tif", "tiff", "ico", "heic", "tga", "psd"].includes(e)) return "image";
+    if (["pdf", "docx", "doc", "md", "markdown", "html", "htm", "xhtml", "txt", "text", "epub", "rtf", "odt"].includes(e)) return "document";
     if (["svg"].includes(e)) return "vector";
-    if (["zip", "tar", "gz", "tgz", "directory", "folder"].includes(e)) return "archive";
-    if (["csv", "json", "xlsx", "xls", "yaml", "xml", "toml", "sql", "sqlite", "db", "log", "bib", "ics"].includes(e)) return "data";
+    if (["zip", "tar", "gz", "tgz", "folder"].includes(e)) return "archive";
+    if (["csv", "tsv", "json", "xlsx", "yaml", "yml", "xml", "toml", "sqlite", "sqlite3", "db", "db3", "log", "bib", "ics"].includes(e)) return "data";
     return "unknown";
 };
 
@@ -33,7 +33,7 @@ export const DropZone: React.FC<DropZoneProps> = ({ files, onAddFiles, onRemoveF
     addFilesRef.current = onAddFiles;
     const [isDragging, setIsDragging] = useState(false);
     const fileRef = useRef<HTMLInputElement>(null);
-    const suggestions = compatibleFormats.slice(0, 4);
+    const suggestions = compatibleFormats.filter(format => format.is_recommended).slice(0, 4);
 
     const processFiles = (raw: FileList | null) => {
         if (!raw) return;
@@ -161,10 +161,10 @@ export const DropZone: React.FC<DropZoneProps> = ({ files, onAddFiles, onRemoveF
             {files.length > 0 && (
                 <div className="space-y-6">
                     <div className="flex items-center justify-between">
-                        <h3 className="text-[14px] font-semibold text-text-primary">Queue · {files.length} files</h3>
+                        <h3 className="text-[14px] font-semibold text-text-primary">Queue · {files.length} file{files.length === 1 ? "" : "s"}</h3>
                         <div className="flex gap-2">
                             <button
-                                onClick={() => void handleSelectFiles("files")}
+                                onClick={() => void handleSelectFiles("files").catch(e => setScanError(String(e)))}
                                 className="btn-ghost h-[32px] px-2 text-[12px] flex items-center gap-1.5"
                             >
                                 <Plus className="w-3.5 h-3.5" />
@@ -189,7 +189,7 @@ export const DropZone: React.FC<DropZoneProps> = ({ files, onAddFiles, onRemoveF
                                         <div className="truncate flex-1">
                                             <div className="text-[13px] font-medium text-text-primary truncate">{f.name}</div>
                                             <div className="text-[11px] text-text-muted font-mono uppercase">
-                                                {(f.size / (1024*1024)).toFixed(2)} MB · {f.extension}
+                                                {f.extension === "folder" ? "" : `${(f.size / (1024*1024)).toFixed(2)} MB · `}{f.extension}
                                             </div>
                                         </div>
                                     </div>

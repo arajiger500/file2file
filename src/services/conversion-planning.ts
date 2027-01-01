@@ -31,7 +31,10 @@ export function sanitizeSettings(value: unknown): AdvancedSettings {
     ];
 
     return {
-        crf: Math.max(0, Math.min(51, Math.round(Number(candidate.crf) || DEFAULT_SETTINGS.crf))),
+        // 0 is a valid quality, so it must not fall through to the default.
+        crf: Number.isFinite(candidate.crf)
+            ? Math.max(0, Math.min(51, Math.round(candidate.crf as number)))
+            : DEFAULT_SETTINGS.crf,
         resolution,
         hardwareAccel: candidate.hardwareAccel === true,
         selectedEncoder: encoders.includes(String(candidate.selectedEncoder))
